@@ -171,6 +171,23 @@ describe("OpenCode v2 native HTTP hooks", () => {
     expect(retry.decision).toEqual({ retry: false });
   });
 
+  it("falls back to a valid account when the active one has expired", async () => {
+    const saved = mocks.account.credentials.expiresAt;
+    mocks.account.credentials.expiresAt = Date.now() - 60_000;
+    try {
+      const hooks = createV2Hooks();
+      const event = {
+        sessionID: "session-expired", agent: "build", kind: "primary", model,
+        request: new Request("https://api.anthropic.com/v1/messages", { method: "POST", body: JSON.stringify({ messages: [] }) }),
+      } as unknown as SessionHttpRequest;
+      await hooks.request(event);
+      expect(event.request.headers.get("authorization")).toBe("Bearer token-two");
+      expect(setActiveAccount).toHaveBeenCalledWith("two");
+    } finally {
+      mocks.account.credentials.expiresAt = saved;
+    }
+  });
+
   it("bounds retries starting at attempt 1", async () => {
     const hooks = createV2Hooks();
     await hooks.request(makeEvent({ messages: [] }));
@@ -425,9 +442,12 @@ describe("secondary account refresh (multi-account 429 rotation)", () => {
         },
       };
       const cleanup = await plugin.setup(ctx as never);
-      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      // Runs once at startup so expired secondaries are usable immediately.
+      await vi.advanceTimersByTimeAsync(0);
       expect(refreshIfNeeded).toHaveBeenCalledTimes(1);
-      expect(refreshIfNeeded).toHaveBeenCalledWith(mocks.second, true);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(refreshIfNeeded).toHaveBeenCalledTimes(2);
+      for (const call of vi.mocked(refreshIfNeeded).mock.calls) expect(call).toEqual([mocks.second, true]);
       if (cleanup) await cleanup();
     } finally {
       vi.clearAllTimers();

@@ -1,3 +1,8 @@
+## 2026-11-15 01:46 — opencode-anthropic-dark-auth
+**Summary**: Arreglé 'Account token expired' en dark-auth v2: el request hook ahora cae a una cuenta válida si la activa/rotada está vencida, y la renovación de secundarias corre al iniciar además de cada 5 min. Sin commit todavía.
+**Verified**: Inspección de dark-auth-accounts.json y opencode auth export (4 cuentas vencidas a la vez, activa 249fe65e válida); error localizado en opencode.log 04:44 en dist/v2.js:83; npm test 52 passed (1 test nuevo de fallback, timer ajustado); npm run build OK; git diff --check limpio. Sin reinicio ni request real.
+**Completed**: none
+---
 ## 2026-11-10 00:27 — opencode-anthropic-dark-auth
 **Summary**: Subí ccVersion a 2.1.321 para que Anthropic acepte claude-fable-5-2 (exigía >=2.1.290). Test actualizado, build hecho; falta reinicio del servicio por el usuario y commit.
 **Verified**: npm test 51 passed; npm run build OK; dist/model-config.js contiene ccVersion 2.1.321; ANTHROPIC_CLI_VERSION no está definida en la shell. Sin request real a fable-5-2.

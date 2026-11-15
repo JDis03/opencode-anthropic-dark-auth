@@ -77,7 +77,21 @@ export function createV2Hooks() {
 
   async function request(event: SessionHttpRequest): Promise<void> {
     if (!anthropicMessages(event.request)) return;
-    const account = loadAccounts().accounts.find((item) => item.id === rotated.get(event.sessionID)) ?? getActiveAccount();
+    let account = loadAccounts().accounts.find((item) => item.id === rotated.get(event.sessionID)) ?? getActiveAccount();
+    if (!account || !account.enabled || account.credentials.expiresAt <= Date.now()) {
+      // An expired pinned/active account (e.g. after OpenCode was closed long
+      // enough for every token to lapse) must not block a still-valid one.
+      const now = Date.now();
+      const fallback = loadAccounts().accounts.find((item) => item.enabled &&
+        item.credentials.expiresAt > now && !(item.rateLimitedUntil && item.rateLimitedUntil > now));
+      if (fallback) {
+        if (fallback.id !== account?.id) {
+          rotated.delete(event.sessionID);
+          setActiveAccount(fallback.id);
+        }
+        account = fallback;
+      }
+    }
     if (!account || !account.enabled) throw new Error("[dark-auth] No enabled account. Authenticate first.");
     // V2 owns the OAuth refresh lifecycle in its connection store. Refreshing
     // here (or in the timer below) rotates the token in our account file only,
@@ -289,7 +303,7 @@ export default Plugin.define({
     // accounts, an exact token match can safely establish that provenance.
     // A different account in Claude Code must never overwrite the active one.
     let running = false;
-    const refreshTimer = setInterval(async () => {
+    const tick = async () => {
       if (running) return;
       running = true;
       try {
@@ -331,8 +345,12 @@ export default Plugin.define({
       } finally {
         running = false;
       }
-    }, PROACTIVE_REFRESH_INTERVAL_MS);
+    };
+    const refreshTimer = setInterval(tick, PROACTIVE_REFRESH_INTERVAL_MS);
     refreshTimer.unref();
+    // Renew secondary accounts right away: after a long shutdown they are all
+    // expired, and waiting 5 minutes leaves only the Core account usable.
+    void tick();
     return () => clearInterval(refreshTimer);
   },
 });
