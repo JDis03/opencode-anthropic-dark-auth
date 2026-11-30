@@ -202,6 +202,102 @@ export function handleRateLimit(
   return available[0];
 }
 
+export interface UnusableAccountResult {
+  /** Next immediately usable account (enabled, unexpired, not rate-limited), if any */
+  next: Account | null;
+  /** Account set as activeAccountId (may be rate-limited if no ready account exists) */
+  switchedTo: Account | null;
+}
+
+const UNUSABLE_ACCOUNT_PATTERNS: readonly RegExp[] = [
+  /oauth\b[^.\n]*not allowed/i,
+  /organization\b[^.\n]*(disabled|suspended|not allowed)/i,
+  /account\b[^.\n]*(disabled|suspended|banned|terminated)/i,
+  /subscription\b[^.\n]*(expired|ended|cancell?ed|inactive|required)/i,
+  /credit balance is too low/i,
+];
+
+/**
+ * Extract the provider error message from an Anthropic JSON (or plain text)
+ * error response body.
+ */
+export function extractErrorMessage(body: string): string {
+  if (!body) return "";
+  try {
+    const parsed = JSON.parse(body) as {
+      error?: { message?: unknown };
+      message?: unknown;
+    };
+    if (typeof parsed?.error?.message === "string") return parsed.error.message;
+    if (typeof parsed?.message === "string") return parsed.message;
+  } catch {
+    // Non-JSON response body
+  }
+  return body;
+}
+
+/**
+ * Determine whether a provider error indicates the account itself cannot make
+ * OAuth requests anymore (e.g. subscription ended, OAuth disallowed for org,
+ * org/account disabled) rather than a transient or request-specific error.
+ */
+export function isUnusableAccountError(
+  status: number | undefined,
+  message: string | undefined,
+): boolean {
+  if (!message) return false;
+  if (status !== undefined && status !== 400 && status !== 401 && status !== 403) {
+    return false;
+  }
+  return UNUSABLE_ACCOUNT_PATTERNS.some((pattern) => pattern.test(message));
+}
+
+/**
+ * Disable an account that can no longer authenticate (e.g. subscription ended /
+ * OAuth disallowed for its organization) and switch activeAccountId to the
+ * next valid account so requests never remain stuck on the broken account.
+ */
+export function handleUnusableAccount(accountId: string): UnusableAccountResult {
+  const storage = loadAccounts();
+  const now = Date.now();
+
+  const account = storage.accounts.find((a) => a.id === accountId);
+  if (account) {
+    account.enabled = false;
+  }
+  invalidateCache(accountId);
+
+  const valid = storage.accounts.filter(
+    (a) =>
+      a.id !== accountId &&
+      a.enabled &&
+      a.credentials.expiresAt > now
+  );
+
+  const ready = valid.find(
+    (a) => !a.rateLimitedUntil || a.rateLimitedUntil <= now
+  );
+  if (ready) {
+    storage.activeAccountId = ready.id;
+    saveAccounts(storage);
+    return { next: ready, switchedTo: ready };
+  }
+
+  const rateLimited = valid.sort(
+    (a, b) => (a.rateLimitedUntil ?? 0) - (b.rateLimitedUntil ?? 0)
+  )[0];
+  if (rateLimited) {
+    storage.activeAccountId = rateLimited.id;
+    saveAccounts(storage);
+    return { next: null, switchedTo: rateLimited };
+  }
+
+  if (account) {
+    saveAccounts(storage);
+  }
+  return { next: null, switchedTo: null };
+}
+
 /**
  * Get shortest wait time across all rate-limited accounts
  */

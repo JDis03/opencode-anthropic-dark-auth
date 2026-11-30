@@ -30,9 +30,12 @@ vi.mock("./oauth.js", () => ({
 import { loadAccounts, saveAccounts, importFromClaudeCode } from "./storage.js";
 import { refreshToken } from "./oauth.js";
 import {
+  extractErrorMessage,
   refreshIfNeeded,
   invalidateCache,
   handleRateLimit,
+  handleUnusableAccount,
+  isUnusableAccountError,
   getCachedCredentials,
 } from "./accounts.js";
 
@@ -296,5 +299,97 @@ describe("handleRateLimit — 429 rotation (regression: was dead-imported and un
     const next = handleRateLimit("acc-1", 60_000);
 
     expect(next?.id).toBe("acc-3");
+  });
+});
+
+describe("isUnusableAccountError / extractErrorMessage", () => {
+  it("extracts Anthropic JSON error messages and matches org/OAuth/subscription rejections", () => {
+    const body = JSON.stringify({
+      type: "error",
+      error: {
+        type: "authentication_error",
+        message: "OAuth authentication is currently not allowed for this organization.",
+      },
+    });
+    expect(extractErrorMessage(body)).toBe(
+      "OAuth authentication is currently not allowed for this organization.",
+    );
+    expect(isUnusableAccountError(403, extractErrorMessage(body))).toBe(true);
+    expect(isUnusableAccountError(undefined, extractErrorMessage(body))).toBe(true);
+    expect(
+      isUnusableAccountError(400, "Your credit balance is too low to access the Anthropic API."),
+    ).toBe(true);
+    expect(isUnusableAccountError(403, "This organization has been disabled.")).toBe(true);
+    expect(isUnusableAccountError(403, "Your subscription has expired.")).toBe(true);
+  });
+
+  it("does not flag transient, token-expiry, model-access or WAF errors as unusable accounts", () => {
+    expect(isUnusableAccountError(401, "OAuth token has expired.")).toBe(false);
+    expect(isUnusableAccountError(401, "OAuth access token has been revoked.")).toBe(false);
+    expect(
+      isUnusableAccountError(403, "Your account does not have access to model claude-opus-4."),
+    ).toBe(false);
+    expect(isUnusableAccountError(403, "<html><body>403 Forbidden</body></html>")).toBe(false);
+    expect(isUnusableAccountError(429, "OAuth authentication is currently not allowed")).toBe(false);
+    expect(isUnusableAccountError(500, "Internal server error")).toBe(false);
+  });
+});
+
+describe("handleUnusableAccount", () => {
+  it("disables the broken account and switches to the next ready valid account", () => {
+    const broken = makeAccount({ id: "acc-1" });
+    const expired = makeAccount({
+      id: "acc-2",
+      credentials: { accessToken: "e", refreshToken: "r", expiresAt: Date.now() - 10_000 },
+    });
+    const working = makeAccount({ id: "acc-3" });
+    mocks.loadAccountsReturn = {
+      version: 1,
+      accounts: [broken, expired, working],
+      activeAccountId: "acc-1",
+    };
+
+    const result = handleUnusableAccount("acc-1");
+
+    expect(result.next?.id).toBe("acc-3");
+    expect(result.switchedTo?.id).toBe("acc-3");
+    expect(broken.enabled).toBe(false);
+    expect(saveAccounts).toHaveBeenCalledTimes(1);
+    const saved = (saveAccounts as any).mock.calls[0][0];
+    expect(saved.activeAccountId).toBe("acc-3");
+  });
+
+  it("switches activeAccountId to the soonest rate-limited valid account when none are immediately ready", () => {
+    const broken = makeAccount({ id: "acc-1" });
+    const later = makeAccount({ id: "acc-2", rateLimitedUntil: Date.now() + 3_600_000 });
+    const sooner = makeAccount({ id: "acc-3", rateLimitedUntil: Date.now() + 60_000 });
+    mocks.loadAccountsReturn = {
+      version: 1,
+      accounts: [broken, later, sooner],
+      activeAccountId: "acc-1",
+    };
+
+    const result = handleUnusableAccount("acc-1");
+
+    expect(result.next).toBeNull();
+    expect(result.switchedTo?.id).toBe("acc-3");
+    expect(broken.enabled).toBe(false);
+    const saved = (saveAccounts as any).mock.calls[0][0];
+    expect(saved.activeAccountId).toBe("acc-3");
+  });
+
+  it("disables the account and returns nulls when no other valid account exists", () => {
+    const broken = makeAccount({ id: "acc-1" });
+    mocks.loadAccountsReturn = {
+      version: 1,
+      accounts: [broken],
+      activeAccountId: "acc-1",
+    };
+
+    const result = handleUnusableAccount("acc-1");
+
+    expect(result).toEqual({ next: null, switchedTo: null });
+    expect(broken.enabled).toBe(false);
+    expect(saveAccounts).toHaveBeenCalledTimes(1);
   });
 });

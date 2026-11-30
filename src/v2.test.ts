@@ -25,12 +25,18 @@ vi.mock("./storage.js", () => ({
   setActiveAccount: vi.fn(),
   logToFile: vi.fn(),
 }));
-vi.mock("./accounts.js", () => ({
-  getCachedCredentials: vi.fn(async (id: string) => id === "two" ? mocks.second.credentials : mocks.account.credentials),
-  invalidateCache: vi.fn(),
-  refreshIfNeeded: vi.fn(async () => ({ accessToken: "new-token", refreshToken: "new-refresh", expiresAt: 9999999999999 })),
-  handleRateLimit: vi.fn(() => mocks.second),
-}));
+vi.mock("./accounts.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./accounts.js")>();
+  return {
+    extractErrorMessage: actual.extractErrorMessage,
+    isUnusableAccountError: actual.isUnusableAccountError,
+    getCachedCredentials: vi.fn(async (id: string) => id === "two" ? mocks.second.credentials : mocks.account.credentials),
+    invalidateCache: vi.fn(),
+    refreshIfNeeded: vi.fn(async () => ({ accessToken: "new-token", refreshToken: "new-refresh", expiresAt: 9999999999999 })),
+    handleRateLimit: vi.fn(() => mocks.second),
+    handleUnusableAccount: vi.fn(() => ({ next: mocks.second, switchedTo: mocks.second })),
+  };
+});
 vi.mock("./oauth.js", () => ({
   generatePKCE: vi.fn(() => ({ verifier: "verifier", challenge: "challenge", createdAt: 1 })),
   buildAuthorizeURL: vi.fn(() => "https://claude.ai/authorize"),
@@ -39,7 +45,7 @@ vi.mock("./oauth.js", () => ({
 }));
 
 import plugin, { createV2Hooks, refreshSecondaryAccounts } from "./v2.js";
-import { getCachedCredentials, handleRateLimit, invalidateCache, refreshIfNeeded } from "./accounts.js";
+import { getCachedCredentials, handleRateLimit, handleUnusableAccount, invalidateCache, refreshIfNeeded } from "./accounts.js";
 import { importFromAuthJson, importFromClaudeCode, loadAccounts, logToFile, setActiveAccount, upsertAccount } from "./storage.js";
 import { exchangeCode, refreshToken } from "./oauth.js";
 
@@ -65,6 +71,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.active = "one";
   mocks.imported = null;
+  mocks.account.enabled = true;
+  mocks.second.enabled = true;
+  delete (mocks.account as typeof mocks.account & { rateLimitedUntil?: number }).rateLimitedUntil;
+  delete (mocks.second as typeof mocks.second & { rateLimitedUntil?: number }).rateLimitedUntil;
   mocks.account.credentials = { accessToken: "token-one", refreshToken: "refresh-one", expiresAt: 9999999999999 };
   mocks.second.credentials = { accessToken: "token-two", refreshToken: "refresh-two", expiresAt: 9999999999999 };
   delete (mocks.account as typeof mocks.account & { source?: string }).source;
@@ -76,6 +86,7 @@ beforeEach(() => {
   vi.mocked(setActiveAccount).mockImplementation((id) => { mocks.active = id; });
   vi.mocked(getCachedCredentials).mockImplementation(async (id) => id === "two" ? mocks.second.credentials : mocks.account.credentials);
   vi.mocked(handleRateLimit).mockReturnValue(mocks.second);
+  vi.mocked(handleUnusableAccount).mockReturnValue({ next: mocks.second, switchedTo: mocks.second });
   vi.mocked(refreshIfNeeded).mockResolvedValue({ accessToken: "new-token", refreshToken: "new-refresh", expiresAt: 9999999999999 });
 });
 
@@ -243,6 +254,91 @@ describe("OpenCode v2 native HTTP hooks", () => {
     const retry = makeRetry(529);
     await hooks.retry(retry);
     expect(retry.decision).toEqual({ retry: false });
+  });
+
+  it("disables an org-blocked (403) account, switches to the working one and retries immediately", async () => {
+    const hooks = createV2Hooks();
+    const event = makeEvent({ messages: [] });
+    await hooks.request(event);
+    const body = JSON.stringify({
+      type: "error",
+      error: {
+        type: "authentication_error",
+        message: "OAuth authentication is currently not allowed for this organization.",
+      },
+    });
+    const resEvent = { ...event, response: new Response(body, { status: 403 }) } as SessionHttpResponse;
+    await hooks.response(resEvent);
+    expect(handleUnusableAccount).toHaveBeenCalledWith("one");
+    expect(await resEvent.response.text()).toContain("OAuth authentication is currently not allowed");
+    for (const [msg] of vi.mocked(logToFile).mock.calls) {
+      expect(msg).not.toContain("not allowed for this organization");
+    }
+    const retry = makeRetry(403);
+    await hooks.retry(retry);
+    expect(handleUnusableAccount).toHaveBeenCalledTimes(1);
+    expect(retry.decision).toEqual({ retry: true, delay: 0 });
+    const next = makeEvent({ messages: [] });
+    await hooks.request(next);
+    expect(next.request.headers.get("authorization")).toBe("Bearer token-two");
+  });
+
+  it("stops retrying when a 403 account is disabled and the only fallback is long rate-limited", async () => {
+    const hooks = createV2Hooks();
+    const event = makeEvent({ messages: [] });
+    await hooks.request(event);
+    const limited = { ...mocks.second, rateLimitedUntil: Date.now() + 3_600_000 };
+    vi.mocked(handleUnusableAccount).mockReturnValueOnce({ next: null, switchedTo: limited });
+    const body = JSON.stringify({ error: { message: "OAuth authentication is currently not allowed for this organization." } });
+    await hooks.response({ ...event, response: new Response(body, { status: 403 }) } as SessionHttpResponse);
+    const retry = makeRetry(403);
+    await hooks.retry(retry);
+    expect(retry.decision).toEqual({ retry: false });
+  });
+
+  it("waits and retries on the fallback account if its rate limit is within the retry cap", async () => {
+    const hooks = createV2Hooks();
+    const event = makeEvent({ messages: [] });
+    await hooks.request(event);
+    const shortLimit = { ...mocks.second, rateLimitedUntil: Date.now() + 4_000 };
+    vi.mocked(handleUnusableAccount).mockReturnValueOnce({ next: null, switchedTo: shortLimit });
+    const body = JSON.stringify({ error: { message: "OAuth authentication is currently not allowed for this organization." } });
+    await hooks.response({ ...event, response: new Response(body, { status: 403 }) } as SessionHttpResponse);
+    const retry = makeRetry(403);
+    await hooks.retry(retry);
+    expect(retry.decision.retry).toBe(true);
+    if (retry.decision.retry) {
+      expect(retry.decision.delay).toBeGreaterThan(0);
+      expect(retry.decision.delay).toBeLessThanOrEqual(4_000);
+    }
+  });
+
+  it("does not disable an account on non-org 403 errors such as model access restrictions", async () => {
+    const hooks = createV2Hooks();
+    const event = makeEvent({ messages: [] });
+    await hooks.request(event);
+    const body = JSON.stringify({ error: { message: "Your account does not have access to model claude-opus-4." } });
+    await hooks.response({ ...event, response: new Response(body, { status: 403 }) } as SessionHttpResponse);
+    expect(handleUnusableAccount).not.toHaveBeenCalled();
+  });
+
+  it("falls back to an enabled account even if rate-limited when the active account is disabled", async () => {
+    mocks.account.enabled = false;
+    (mocks.second as typeof mocks.second & { rateLimitedUntil?: number }).rateLimitedUntil = Date.now() + 60_000;
+    const hooks = createV2Hooks();
+    const event = makeEvent({ messages: [] });
+    await hooks.request(event);
+    expect(event.request.headers.get("authorization")).toBe("Bearer token-two");
+    expect(setActiveAccount).toHaveBeenCalledWith("two");
+  });
+
+  it("switches away from a rate-limited active account when another valid account is ready", async () => {
+    (mocks.account as typeof mocks.account & { rateLimitedUntil?: number }).rateLimitedUntil = Date.now() + 60_000;
+    const hooks = createV2Hooks();
+    const event = makeEvent({ messages: [] });
+    await hooks.request(event);
+    expect(event.request.headers.get("authorization")).toBe("Bearer token-two");
+    expect(setActiveAccount).toHaveBeenCalledWith("two");
   });
 });
 

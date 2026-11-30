@@ -1,3 +1,13 @@
+## 2026-11-30 09:35 — opencode-anthropic-dark-auth
+**Summary**: Implementé detección y failover automático cuando una cuenta devuelve error permanente de suscripción/organización (ej. HTTP 403 'OAuth authentication is currently not allowed for this organization.'), deshabilitándola y cambiando a la cuenta que funciona en v2 y legacy. Además deshabilité la cuenta 192e4dc5 en dark-auth-accounts.json (con backup .bak-20261130) y restauré 249fe65e como activa.
+**Verified**: npm test: 63 passed (3 archivos, 11 tests nuevos en accounts.test.ts y v2.test.ts); npm run build (tsc) OK; git diff --check limpio; inspección de ~/.config/opencode/dark-auth-accounts.json confirmó backup .bak-20261130 creado, 192e4dc5 enabled=false y activeAccountId=249fe65e. Sin commit ni reinicio de OpenCode.
+**Completed**: none
+---
+## 2026-11-15 01:51 — opencode-anthropic-dark-auth
+**Summary**: Dejé habilitadas solo las 2 cuentas que usa el usuario (249fe65e activa, 192e4dc5); 7 entradas duplicadas deshabilitadas con backup. Commit del fallback a cuenta válida y renovación al arranque.
+**Verified**: Script mostró estado final: 2 ON con ~8h de token, resto off; backup dark-auth-accounts.json.bak-20261115 creado; npm test 52 passed; commit creado localmente (sin push).
+**Completed**: none
+---
 ## 2026-11-15 01:46 — opencode-anthropic-dark-auth
 **Summary**: Arreglé 'Account token expired' en dark-auth v2: el request hook ahora cae a una cuenta válida si la activa/rotada está vencida, y la renovación de secundarias corre al iniciar además de cada 5 min. Sin commit todavía.
 **Verified**: Inspección de dark-auth-accounts.json y opencode auth export (4 cuentas vencidas a la vez, activa 249fe65e válida); error localizado en opencode.log 04:44 en dist/v2.js:83; npm test 52 passed (1 test nuevo de fallback, timer ajustado); npm run build OK; git diff --check limpio. Sin reinicio ni request real.

@@ -4,7 +4,14 @@ import { Plugin, type Credential } from "@opencode/plugin";
 import type { SessionHttpRequest, SessionHttpResponse, SessionRetry } from "@opencode/plugin/promise/session";
 import type { Account, OAuthCredentials } from "./types.js";
 import { buildAuthorizeURL, exchangeCode, generatePKCE, refreshToken } from "./oauth.js";
-import { handleRateLimit, invalidateCache, refreshIfNeeded } from "./accounts.js";
+import {
+  extractErrorMessage,
+  handleRateLimit,
+  handleUnusableAccount,
+  invalidateCache,
+  isUnusableAccountError,
+  refreshIfNeeded,
+} from "./accounts.js";
 import { getActiveAccount, importFromAuthJson, importFromClaudeCode, loadAccounts, logToFile, setActiveAccount, upsertAccount } from "./storage.js";
 import { config, TOKEN_THRESHOLDS } from "./model-config.js";
 import { debugCompactionState, estimateBodyTokens, transformBody, transformResponseStream } from "./transforms.js";
@@ -70,20 +77,34 @@ export async function refreshSecondaryAccounts(
 export function createV2Hooks() {
   // The retry hook has no Request/Response fields. Record only the last attempt
   // for each session and never retain a token or response body here.
-  const attempts = new Map<string, { accountID: string; retryAfter: string | null; tokens: number; debug?: string }>();
+  const attempts = new Map<string, {
+    accountID: string;
+    retryAfter: string | null;
+    tokens: number;
+    debug?: string;
+    unusableHandled?: boolean;
+    unusableNext?: string | null;
+    unusableFallback?: { id: string; rateLimitedUntil?: number } | null;
+  }>();
   const rotated = new Map<string, string>();
   let requestCount = 0;
   let inputTokens = 0;
 
   async function request(event: SessionHttpRequest): Promise<void> {
     if (!anthropicMessages(event.request)) return;
-    let account = loadAccounts().accounts.find((item) => item.id === rotated.get(event.sessionID)) ?? getActiveAccount();
-    if (!account || !account.enabled || account.credentials.expiresAt <= Date.now()) {
-      // An expired pinned/active account (e.g. after OpenCode was closed long
-      // enough for every token to lapse) must not block a still-valid one.
-      const now = Date.now();
-      const fallback = loadAccounts().accounts.find((item) => item.enabled &&
-        item.credentials.expiresAt > now && !(item.rateLimitedUntil && item.rateLimitedUntil > now));
+    const accounts = loadAccounts().accounts;
+    let account = accounts.find((item) => item.id === rotated.get(event.sessionID)) ?? getActiveAccount();
+    const now = Date.now();
+    const unusable = !account || !account.enabled || account.credentials.expiresAt <= now;
+    const rateLimited = !unusable && !!(account!.rateLimitedUntil && account!.rateLimitedUntil > now);
+    if (unusable || rateLimited) {
+      // An expired, disabled, or rate-limited pinned/active account must not
+      // block a still-valid, ready one.
+      const valid = accounts.filter((item) => item.enabled && item.credentials.expiresAt > now);
+      const ready = valid.find((item) => !(item.rateLimitedUntil && item.rateLimitedUntil > now));
+      const fallback = ready ?? (unusable
+        ? valid.sort((a, b) => (a.rateLimitedUntil ?? 0) - (b.rateLimitedUntil ?? 0))[0]
+        : undefined);
       if (fallback) {
         if (fallback.id !== account?.id) {
           rotated.delete(event.sessionID);
@@ -166,6 +187,21 @@ export function createV2Hooks() {
     if (status !== 200) {
       // Do not log raw error bodies: providers may echo sensitive input.
       logToFile(`[dark-auth] Anthropic HTTP ${status}`);
+      if (current && (status === 400 || status === 401 || status === 403)) {
+        const body = await event.response.clone().text().catch(() => "");
+        if (isUnusableAccountError(status, extractErrorMessage(body))) {
+          const result = handleUnusableAccount(current.accountID);
+          current.unusableHandled = true;
+          current.unusableNext = result.next?.id ?? null;
+          current.unusableFallback = result.switchedTo
+            ? { id: result.switchedTo.id, rateLimitedUntil: result.switchedTo.rateLimitedUntil }
+            : null;
+          logToFile(
+            `[dark-auth] Disabled unusable account ${current.accountID} (HTTP ${status})` +
+            (result.switchedTo ? `; switched active to ${result.switchedTo.id}` : "; no other usable account"),
+          );
+        }
+      }
     } else {
       // The request body can be consumed by fetch at this point. Reuse only
       // the metadata captured before dispatch, not a clone of event.request.
@@ -196,6 +232,49 @@ export function createV2Hooks() {
         rotated.delete(event.sessionID);
         event.decision = { retry: false };
       }
+      return;
+    }
+    if (state.unusableHandled) {
+      if (state.unusableNext) {
+        rotated.set(event.sessionID, state.unusableNext);
+        event.decision = { retry: true, delay: 0 };
+        return;
+      }
+      if (state.unusableFallback) {
+        const wait = Math.max(0, (state.unusableFallback.rateLimitedUntil ?? 0) - Date.now());
+        if (wait <= MAX_RETRY_DELAY_MS) {
+          rotated.set(event.sessionID, state.unusableFallback.id);
+          event.decision = { retry: true, delay: wait };
+          return;
+        }
+      }
+      attempts.delete(event.sessionID);
+      rotated.delete(event.sessionID);
+      event.decision = { retry: false };
+      return;
+    }
+    if (isUnusableAccountError(event.error.status, event.error.message)) {
+      const result = handleUnusableAccount(state.accountID);
+      logToFile(
+        `[dark-auth] Disabled unusable account ${state.accountID} (retry hook)` +
+        (result.switchedTo ? `; switched active to ${result.switchedTo.id}` : "; no other usable account"),
+      );
+      if (result.next) {
+        rotated.set(event.sessionID, result.next.id);
+        event.decision = { retry: true, delay: 0 };
+        return;
+      }
+      if (result.switchedTo) {
+        const wait = Math.max(0, (result.switchedTo.rateLimitedUntil ?? 0) - Date.now());
+        if (wait <= MAX_RETRY_DELAY_MS) {
+          rotated.set(event.sessionID, result.switchedTo.id);
+          event.decision = { retry: true, delay: wait };
+          return;
+        }
+      }
+      attempts.delete(event.sessionID);
+      rotated.delete(event.sessionID);
+      event.decision = { retry: false };
       return;
     }
     if (event.error.status === 401) {

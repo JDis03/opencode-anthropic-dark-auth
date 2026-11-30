@@ -26,10 +26,13 @@ import {
 import { transformBody, transformResponseStream, estimateBodyTokens, debugCompactionState } from "./transforms.js";
 import { config, TOKEN_THRESHOLDS, getModelCost } from "./model-config.js";
 import {
+  extractErrorMessage,
   getCachedCredentials,
   refreshIfNeeded,
   invalidateCache,
   handleRateLimit,
+  handleUnusableAccount,
+  isUnusableAccountError,
 } from "./accounts.js";
 
 const PROACTIVE_REFRESH_INTERVAL = 5 * 60 * 1000;
@@ -366,17 +369,40 @@ export default async function darkAuthPlugin({ client }: { client: any }) {
             const MAX_RETRIES = 3;
             const MAX_RETRY_DELAY_MS = 30_000;
             let response: Response | null = null;
+            let currentAccount = account;
 
             for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
               response = await fetch(requestUrl, { ...init, body: transformedBody, headers });
 
               // Log non-200 responses for debugging
+              let errorBody = "";
               if (response.status !== 200) {
                 const cloned = response.clone();
-                const body = await cloned.text().catch(() => "");
-                const logMsg = `Response ${response.status} (attempt ${attempt + 1}): ${body.substring(0, 500)}`;
+                errorBody = await cloned.text().catch(() => "");
+                const logMsg = `Response ${response.status} (attempt ${attempt + 1}): ${errorBody.substring(0, 500)}`;
                 logToFile(`[dark-auth] ${logMsg}`);
                 console.log(`[dark-auth] ${logMsg}`);
+              }
+
+              // ── Unusable account handler (e.g. 403 OAuth not allowed / subscription ended) ──
+              if (
+                (response.status === 400 || response.status === 401 || response.status === 403) &&
+                isUnusableAccountError(response.status, extractErrorMessage(errorBody))
+              ) {
+                const result = handleUnusableAccount(currentAccount.id);
+                logToFile(
+                  `[dark-auth] Disabled unusable account ${currentAccount.id} (HTTP ${response.status})` +
+                  (result.switchedTo ? `; switched active to ${result.switchedTo.id}` : "; no other usable account"),
+                );
+                if (result.next && attempt < MAX_RETRIES - 1) {
+                  const nextCredentials = await getCachedCredentials(result.next.id);
+                  if (nextCredentials) {
+                    currentAccount = result.next;
+                    headers.set("authorization", `Bearer ${nextCredentials.accessToken}`);
+                    continue;
+                  }
+                }
+                break;
               }
 
               // ── 401 handler ──
@@ -384,8 +410,8 @@ export default async function darkAuthPlugin({ client }: { client: any }) {
                 logToFile("[dark-auth] 401 detected, forcing token refresh");
                 console.log("[dark-auth] 401 detected, forcing token refresh");
 
-                invalidateCache(account.id);
-                const refreshed = await refreshIfNeeded(account, true);
+                invalidateCache(currentAccount.id);
+                const refreshed = await refreshIfNeeded(currentAccount, true);
 
                 if (refreshed) {
                   await persistOpenCodeAuth(
@@ -415,7 +441,7 @@ export default async function darkAuthPlugin({ client }: { client: any }) {
 
                 // Mark this account rate-limited and try to rotate to another
                 // enabled, non-rate-limited account before waiting out the delay.
-                const nextAccount = handleRateLimit(account.id, delayMs);
+                const nextAccount = handleRateLimit(currentAccount.id, delayMs);
                 if (nextAccount) {
                   logToFile(
                     `[dark-auth] Rotating to account ${nextAccount.id} after rate limit`,
@@ -426,6 +452,7 @@ export default async function darkAuthPlugin({ client }: { client: any }) {
                   invalidateCache(nextAccount.id);
                   const nextCredentials = await getCachedCredentials(nextAccount.id);
                   if (nextCredentials) {
+                    currentAccount = nextAccount;
                     headers.set("authorization", `Bearer ${nextCredentials.accessToken}`);
                     continue; // Retry immediately with the new account, no wait
                   }
